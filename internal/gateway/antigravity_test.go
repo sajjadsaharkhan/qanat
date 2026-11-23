@@ -79,3 +79,27 @@ func TestForward_Antigravity(t *testing.T) {
 		t.Fatalf("message %d %s (%v)", w.Code, w.Body, err)
 	}
 }
+
+// A 429 that names no retry time (what a request Antigravity dislikes gets)
+// benches the account for seconds, not the default minute that would lock
+// every other user out of it.
+func TestForward_AntigravityBare429(t *testing.T) {
+	bare := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusTooManyRequests)
+		io.WriteString(w, `{"error":{"code":429,"message":"Resource has been exhausted (e.g. check quota).","status":"RESOURCE_EXHAUSTED"}}`)
+	}))
+	defer bare.Close()
+	s := &Snapshot{Gen: 1, accounts: map[string][]*Account{"antigravity": {
+		{ID: "a1", Provider: "antigravity", State: "healthy", AuthKind: "oauth", Token: "t1", BaseURL: bare.URL, Origin: bare.URL, Proxies: []*proxy.Spec{nil}},
+	}}, sticky: map[string]string{}}
+	g := newTestGateway()
+	g.health = proxy.NewHealth()
+	g.log = slog.New(slog.NewTextHandler(io.Discard, nil))
+	body := []byte(`{"model":"gemini-3.8-flash-high","max_tokens":100,"messages":[{"role":"user","content":"hi"}]}`)
+	rt := &route{caller: &caller{snap: s, user: &User{ID: "u1"}, key: &Key{}, plan: &Plan{}}, name: "ag/gemini-3.8-flash-high", body: body,
+		mStart: 10, mEnd: 31, members: []Member{{Provider: "antigravity", Model: "gemini-3.8-flash-high"}}}
+	g.forward(httptest.NewRecorder(), httptest.NewRequest(http.MethodPost, "/v1/messages", nil), rt, forwardOpts{reqID: "r", start: time.Now(), remaining: -1})
+	if left := time.Until(g.cooldown["a1"]); left <= 0 || left > unexplainedCooldown {
+		t.Fatalf("a1 cooldown %v, want at most %v", left, unexplainedCooldown)
+	}
+}

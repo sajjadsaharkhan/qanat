@@ -141,12 +141,11 @@ type declaration struct {
 }
 
 type geminiRequest struct {
-	Contents          []content        `json:"contents"`
-	SystemInstruction *content         `json:"systemInstruction,omitempty"`
-	GenerationConfig  generationConfig `json:"generationConfig"`
-	Tools             []map[string]any `json:"tools,omitempty"`
-	ToolConfig        map[string]any   `json:"toolConfig,omitempty"`
-	SessionID         string           `json:"sessionId"`
+	Contents         []content        `json:"contents"`
+	GenerationConfig generationConfig `json:"generationConfig"`
+	Tools            []map[string]any `json:"tools,omitempty"`
+	ToolConfig       map[string]any   `json:"toolConfig,omitempty"`
+	SessionID        string           `json:"sessionId"`
 }
 
 // envelope is the Cloud Code wrapper. The IDE omits requestType on its chat
@@ -169,10 +168,6 @@ func Translate(body []byte, o Options) (*Request, error) {
 	model, level := Upstream(o.Model)
 	out := &Request{Stream: in.Stream, Tools: map[string]string{}}
 	g := geminiRequest{SessionID: numericID(o.Session)}
-
-	if sys := texts(in.System); sys != "" {
-		g.SystemInstruction = &content{Role: "user", Parts: []part{{Text: &sys}}}
-	}
 
 	var decls []declaration
 	for _, t := range in.Tools {
@@ -207,6 +202,19 @@ func Translate(body []byte, o Options) (*Request, error) {
 		return nil, err
 	}
 	g.Contents = contents
+	// Antigravity answers a detail-free 429 to systemInstruction text it
+	// dislikes, and Claude Code's system prompt trips it (measured against
+	// production: the billing header, the "Claude agent" line, a dual-use
+	// security line, the pasted-content note). The same text as the opening
+	// user turn passes, so it travels there.
+	if sys := texts(in.System); sys != "" {
+		lead := part{Text: &sys}
+		if len(g.Contents) > 0 && g.Contents[0].Role == "user" {
+			g.Contents[0].Parts = append([]part{lead}, g.Contents[0].Parts...)
+		} else {
+			g.Contents = append([]content{{Role: "user", Parts: []part{lead}}}, g.Contents...)
+		}
+	}
 
 	gc := &g.GenerationConfig
 	gc.MaxOutputTokens = min(in.MaxTokens, maxOutput)

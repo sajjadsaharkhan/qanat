@@ -55,7 +55,7 @@ func TestTranslate_Envelope(t *testing.T) {
 		t.Fatalf("envelope %+v", e)
 	}
 	g := e.Request
-	if *g.SystemInstruction.Parts[0].Text != "be brief" || len(g.Contents) != 1 || *g.Contents[0].Parts[0].Text != "hi" {
+	if len(g.Contents) != 1 || len(g.Contents[0].Parts) != 2 || *g.Contents[0].Parts[0].Text != "be brief" || *g.Contents[0].Parts[1].Text != "hi" || strings.Contains(string(r.Body), "systemInstruction") {
 		t.Fatalf("contents %s", r.Body)
 	}
 	if tc := g.GenerationConfig.ThinkingConfig; tc == nil || tc.ThinkingBudget != 24576 || !tc.IncludeThoughts {

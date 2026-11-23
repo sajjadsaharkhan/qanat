@@ -20,6 +20,12 @@ import (
 // reset hours away for one model while the account's other models still work.
 const maxAntigravityCooldown = 10 * time.Minute
 
+// unexplainedCooldown benches an account for a 429 that names no retry time.
+// A real quota 429 carries Google's RetryInfo; a bare "Resource has been
+// exhausted" is what a request Antigravity dislikes gets, and the default
+// minute would lock every user out of the account for one bad request.
+const unexplainedCooldown = 5 * time.Second
+
 // sendAntigravity is send for Antigravity accounts (§7): the Messages body
 // becomes a Cloud Code streamGenerateContent call, and the answer comes back
 // as an Anthropic response, so forward and stream treat it like Claude's:
@@ -62,9 +68,11 @@ func (g *Gateway) sendAntigravity(r *http.Request, a *Account, sp *proxy.Spec, b
 		resp.Body.Close()
 		out := anthropicResponse(resp.StatusCode, antigravity.ErrorBody(resp.StatusCode, raw))
 		if resp.StatusCode == http.StatusTooManyRequests {
-			if d := min(antigravity.RetryAfter(raw, time.Now()), maxAntigravityCooldown); d > 0 {
-				out.Header.Set("Retry-After", strconv.Itoa(int(d.Round(time.Second)/time.Second)))
+			d := min(antigravity.RetryAfter(raw, time.Now()), maxAntigravityCooldown)
+			if d <= 0 {
+				d = unexplainedCooldown // ponytail: a 5s probe loop if a detail-free 429 is real quota; tune if it shows
 			}
+			out.Header.Set("Retry-After", strconv.Itoa(int(d.Round(time.Second)/time.Second)))
 		}
 		return out, nil
 	}
