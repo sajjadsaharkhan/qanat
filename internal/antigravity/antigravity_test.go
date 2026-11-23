@@ -218,3 +218,21 @@ func TestErrors(t *testing.T) {
 		t.Fatalf("%s", s)
 	}
 }
+
+// Gemini ends an answer with an empty part carrying only a signature; it must
+// not become a thinking block after the text, or the message ends on an empty
+// block and Claude Code prints "" as the result.
+func TestStream_TrailingSignatureDropped(t *testing.T) {
+	up := `data: {"response":{"candidates":[{"content":{"role":"model","parts":[{"text":"ok"}]}}]}}
+
+data: {"response":{"candidates":[{"content":{"role":"model","parts":[{"text":"","thoughtSignature":"SIG"}]},"finishReason":"STOP"}]}}
+
+`
+	msg, err := protocol.Collect(NewStream(io.NopCloser(strings.NewReader(up)), "m", nil))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(msg), "thinking") || !strings.Contains(string(msg), `"text":"ok"`) {
+		t.Fatalf("message %s", msg)
+	}
+}

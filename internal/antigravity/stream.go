@@ -70,7 +70,7 @@ type Stream struct {
 	started, done, failed bool
 	open                  string // "", "text" or "thinking": the block being written
 	index                 int    // next content block index
-	toolUse               bool
+	toolUse, texted       bool   // a function call came out; text came out
 	finish                string
 	usage                 *usageMetadata
 }
@@ -154,6 +154,12 @@ func (s *Stream) line(line []byte) {
 				s.sign(pt.ThoughtSignature)
 			}
 			continue
+		case pt.ThoughtSignature != "" && pt.Text == "" && pt.FunctionCall == nil && s.texted:
+			// Gemini closes an answer with an empty part that only carries a
+			// signature. As a thinking block after the text it would end the
+			// message on an empty block (Claude Code's -p prints the last
+			// block, so the result was ""), and only tool calls need one back.
+			continue
 		case pt.ThoughtSignature != "":
 			// The signature belongs to this part: it goes out in a thinking
 			// block just before it, where the request side looks for it.
@@ -161,6 +167,7 @@ func (s *Stream) line(line []byte) {
 		}
 		if pt.Text != "" {
 			s.openBlock("text")
+			s.texted = true
 			s.delta(map[string]any{"type": "text_delta", "text": pt.Text})
 		}
 		if fc := pt.FunctionCall; fc != nil {
