@@ -4,11 +4,9 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"net/http"
 	"time"
 
 	"qanat/internal/core/oauth"
-	"qanat/internal/proxy"
 	"qanat/internal/store/db"
 )
 
@@ -137,9 +135,10 @@ func (s *Server) refreshAccount(ctx context.Context, id string, force bool) {
 		return
 	}
 
-	hc := &http.Client{Timeout: 30 * time.Second}
-	if spec := s.accountProxySpec(ctx, a); spec != nil {
-		hc.Transport = proxy.NewTransport(spec)
+	hc, err := s.upstreamClient(ctx, a, 30*time.Second)
+	if err != nil {
+		s.refreshFailed(ctx, a.ID, err.Error(), false)
+		return
 	}
 	t, err := f.Refresh(ctx, hc, creds.RefreshToken)
 	if err != nil {

@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -436,7 +437,11 @@ func (s *Server) validateAccount(w http.ResponseWriter, r *http.Request, _ *db.G
 		return
 	}
 	start := s.now()
-	resp, err := http.DefaultClient.Do(req2)
+	client, err := s.upstreamClient(ctx, db.GetAccountAdminRow{Provider: req.Provider}, 0)
+	var resp *http.Response
+	if err == nil {
+		resp, err = client.Do(req2)
+	}
 	if err != nil {
 		writeJSON(w, http.StatusOK, accountTestResponse{OK: false, LatencyMS: time.Since(start).Milliseconds(), Error: cleanUpstreamError(err)})
 		return
@@ -552,12 +557,12 @@ func (s *Server) testAccount(w http.ResponseWriter, r *http.Request, actor *db.G
 		return
 	}
 
-	client := &http.Client{}
-	if spec := s.accountProxySpec(r.Context(), a); spec != nil {
-		client.Transport = proxy.NewTransport(spec)
-	}
 	start := s.now()
-	resp, err := client.Do(probe)
+	client, err := s.upstreamClient(r.Context(), a, 0)
+	var resp *http.Response
+	if err == nil {
+		resp, err = client.Do(probe)
+	}
 	if err != nil {
 		res := accountTestResponse{OK: false, LatencyMS: time.Since(start).Milliseconds(), Error: cleanUpstreamError(err)}
 		s.recordCheck(r, actor, a.ID, res)
@@ -614,58 +619,95 @@ func cleanUpstreamError(err error) string {
 	return msg
 }
 
-// accountProxySpec resolves the account's §8.2 chain: its own setting, then
-// its provider's, then the global default. nil means direct.
-func (s *Server) accountProxySpec(ctx context.Context, a db.GetAccountAdminRow) *proxy.Spec {
+// errProxyUnusable: a proxy is set but can't carry traffic. Like the
+// gateway, which sits such an account out, the control plane then refuses
+// rather than reach the provider from the server's own address.
+var errProxyUnusable = errors.New("the proxy set for this account (or its provider, or the default) is disabled, deleted or unreadable, so Qanat won't call the provider directly")
+
+// upstreamClient is the client every control-plane call to a provider uses:
+// the account's §8.2 chain — its own setting, then its provider's, then the
+// global default — resolved the same way the gateway's snapshot does. A
+// sign-in (no account yet) passes just the Provider.
+func (s *Server) upstreamClient(ctx context.Context, a db.GetAccountAdminRow, timeout time.Duration) (*http.Client, error) {
+	spec, err := s.accountProxySpec(ctx, a)
+	if err != nil {
+		return nil, err
+	}
+	hc := &http.Client{Timeout: timeout}
+	if spec != nil {
+		hc.Transport = proxy.NewTransport(spec)
+	}
+	return hc, nil
+}
+
+// accountProxySpec resolves the chain; nil means direct.
+func (s *Server) accountProxySpec(ctx context.Context, a db.GetAccountAdminRow) (*proxy.Spec, error) {
 	c := proxyChoice{a.ProxyID, a.ProxyGroupID, a.ProxyDirect}
 	if c == (proxyChoice{}) {
 		rows, err := s.q.ListProviderProxies(ctx)
-		if err == nil {
-			for _, row := range rows {
-				if row.Provider == a.Provider {
-					c = proxyChoice{row.ProxyID, row.ProxyGroupID, row.ProxyDirect}
-					break
-				}
+		if err != nil {
+			return nil, err
+		}
+		for _, row := range rows {
+			if row.Provider == a.Provider {
+				c = proxyChoice{row.ProxyID, row.ProxyGroupID, row.ProxyDirect}
+				break
 			}
 		}
 	}
 	if c == (proxyChoice{}) {
-		if p, err := s.q.GetDefaultProxy(ctx); err == nil {
-			return s.proxySpec(ctx, p.ID, p.Type, p.Host, int(p.Port), p.Username, p.Password)
+		p, err := s.q.GetDefaultProxy(ctx)
+		switch {
+		case notFound(err):
+			return nil, nil // no default: direct
+		case err != nil:
+			return nil, err
+		case !p.Enabled:
+			return nil, errProxyUnusable
 		}
-		return nil
+		return s.proxySpec(p.ID, p.Type, p.Host, int(p.Port), p.Username, p.Password)
 	}
 	switch {
 	case c.direct:
-		return nil
+		return nil, nil
 	case c.proxyID != nil:
-		if p, err := s.q.GetProxy(ctx, *c.proxyID); err == nil {
-			return s.proxySpec(ctx, p.ID, p.Type, p.Host, int(p.Port), p.Username, p.Password)
+		p, err := s.q.GetProxy(ctx, *c.proxyID)
+		if notFound(err) || err == nil && !p.Enabled {
+			return nil, errProxyUnusable
 		}
+		if err != nil {
+			return nil, err
+		}
+		return s.proxySpec(p.ID, p.Type, p.Host, int(p.Port), p.Username, p.Password)
 	case c.groupID != nil:
 		members, err := s.q.ListProxyGroupMembers(ctx)
-		if err == nil {
-			for _, m := range members {
-				if m.GroupID != *c.groupID {
-					continue
-				}
-				if p, err := s.q.GetProxy(ctx, m.ProxyID); err == nil && p.Enabled {
-					return s.proxySpec(ctx, p.ID, p.Type, p.Host, int(p.Port), p.Username, p.Password)
+		if err != nil {
+			return nil, err
+		}
+		for _, m := range members {
+			if m.GroupID != *c.groupID {
+				continue
+			}
+			if p, err := s.q.GetProxy(ctx, m.ProxyID); err == nil && p.Enabled {
+				if spec, err := s.proxySpec(p.ID, p.Type, p.Host, int(p.Port), p.Username, p.Password); err == nil {
+					return spec, nil
 				}
 			}
 		}
 	}
-	return nil
+	return nil, errProxyUnusable
 }
 
-func (s *Server) proxySpec(ctx context.Context, id, typ, host string, port int, username *string, password []byte) *proxy.Spec {
+func (s *Server) proxySpec(id, typ, host string, port int, username *string, password []byte) (*proxy.Spec, error) {
 	spec := &proxy.Spec{ID: id, Type: typ, Host: host, Port: port, Username: deref(username)}
 	if password != nil {
-		if pw, err := proxy.OpenPassword(s.opts.Box, id, password); err == nil {
-			spec.Password = pw
+		pw, err := proxy.OpenPassword(s.opts.Box, id, password)
+		if err != nil {
+			return nil, errProxyUnusable // the gateway sits it out too
 		}
+		spec.Password = pw
 	}
-	return spec
+	return spec, nil
 }
 
 // --- mapping (REQ-MAP-01/02) -----------------------------------------------------

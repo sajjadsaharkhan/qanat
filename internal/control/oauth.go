@@ -19,9 +19,13 @@ import (
 // code+state go to the exchange, which creates — or re-signs-in — the
 // account with its tokens sealed.
 
-// oauthHTTPClient reaches the providers' token endpoints. Tests override the
-// flows' URLs, not this client.
-var oauthHTTPClient = &http.Client{Timeout: 30 * time.Second}
+// oauthHTTPClient reaches a provider's token endpoints through the proxy its
+// accounts use (provider proxy, else the default), so sign-in leaves from the
+// same egress as the refresher and the gateway. Going direct gets Anthropic's
+// 403 "Request not allowed" from blocked regions (9router #1027).
+func (s *Server) oauthHTTPClient(r *http.Request, providerID string) (*http.Client, error) {
+	return s.upstreamClient(r.Context(), db.GetAccountAdminRow{Provider: providerID}, 30*time.Second)
+}
 
 type oauthPendingEntry struct {
 	pending   *oauth.Pending
@@ -97,10 +101,14 @@ func (s *Server) oauthExchange(w http.ResponseWriter, r *http.Request, actor *db
 	if !decode(w, r, &req) {
 		return
 	}
+	hc, err := s.oauthHTTPClient(r, providerID)
+	if err != nil {
+		fail(w, http.StatusBadGateway, "oauth_exchange_failed", "Can't reach the provider: "+err.Error())
+		return
+	}
 	var tokens *oauth.Tokens
-	var err error
 	if req.RefreshToken != "" {
-		tokens, err = f.Import(r.Context(), oauthHTTPClient, req.RefreshToken)
+		tokens, err = f.Import(r.Context(), hc, req.RefreshToken)
 		if err != nil {
 			fail(w, http.StatusBadGateway, "oauth_exchange_failed", "The provider refused that token: "+err.Error())
 			return
@@ -123,7 +131,7 @@ func (s *Server) oauthExchange(w http.ResponseWriter, r *http.Request, actor *db
 			return
 		}
 
-		tokens, err = f.Exchange(r.Context(), oauthHTTPClient, req.Code, req.State, req.RedirectURI, entry.pending)
+		tokens, err = f.Exchange(r.Context(), hc, req.Code, req.State, req.RedirectURI, entry.pending)
 		if err != nil {
 			fail(w, http.StatusBadGateway, "oauth_exchange_failed",
 				"The provider refused the sign-in: "+err.Error())

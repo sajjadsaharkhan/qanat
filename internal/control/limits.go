@@ -12,7 +12,6 @@ import (
 
 	"qanat/internal/core/oauth"
 	"qanat/internal/core/providerlimits"
-	"qanat/internal/proxy"
 	"qanat/internal/store/db"
 )
 
@@ -147,9 +146,9 @@ func (s *Server) fetchLimits(ctx context.Context, a db.GetAccountAdminRow) (*lim
 	if err != nil {
 		return nil, err
 	}
-	hc := &http.Client{Timeout: 20 * time.Second}
-	if spec := s.accountProxySpec(ctx, a); spec != nil {
-		hc.Transport = proxy.NewTransport(spec)
+	hc, err := s.upstreamClient(ctx, a, 20*time.Second)
+	if err != nil {
+		return nil, err
 	}
 	snap, err := providerlimits.Fetch(ctx, hc, a.Provider, creds.AccessToken, deref(a.BaseUrl), creds.Upstream())
 	if errors.Is(err, providerlimits.ErrUnauthorized) && a.AuthKind == "oauth" {

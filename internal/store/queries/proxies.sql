@@ -13,9 +13,9 @@ FROM proxies
 WHERE id = $1;
 
 -- name: GetDefaultProxy :one
-SELECT id, type, host, port, username, password
+SELECT id, type, host, port, username, password, enabled
 FROM proxies
-WHERE is_default AND enabled
+WHERE is_default
 ORDER BY created_at, id
 LIMIT 1;
 

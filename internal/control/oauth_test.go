@@ -6,6 +6,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -14,6 +15,7 @@ import (
 	"qanat/internal/platform"
 	"qanat/internal/store/storetest"
 	"qanat/internal/testkit/itenv"
+	"qanat/internal/testkit/proxytest"
 )
 
 // newOAuthHarness is the control harness with a master key, plus the Claude
@@ -163,5 +165,35 @@ func TestOAuthSignInRejectedInputs(t *testing.T) {
 	}
 	if !strings.Contains(accounts[0]["label"].(string), "@") {
 		t.Fatalf("label should be the email: %v", accounts[0])
+	}
+}
+
+// §8.2 on sign-in: the token exchange leaves through the default proxy (a
+// direct call from a blocked region gets Anthropic's 403 "Request not
+// allowed"), and a default proxy that's disabled refuses the sign-in rather
+// than falling back to direct.
+func TestOAuthSignInUsesProxy(t *testing.T) {
+	if testing.Short() {
+		t.Skip("integration test")
+	}
+	h := newOAuthHarness(t)
+	fakeClaude(t)
+	tp := proxytest.New(t, "", "")
+	host, port := tp.HostPort()
+	root := h.signInRoot()
+	var p struct{ ID string }
+	body := `{"type":"http","host":"` + host + `","port":` + strconv.Itoa(port) + `,"is_default":true`
+	if st := h.do(root, "POST", "/api/admin/proxies", body+`}`, &p); st != 201 {
+		t.Fatalf("create proxy: %d", st)
+	}
+	if _, _, st := h.signInOut(root, "code1"); st != 201 || tp.Hits() == 0 {
+		t.Fatalf("sign-in: %d, proxy hits %d", st, tp.Hits())
+	}
+	if st := h.do(root, "PUT", "/api/admin/proxies/"+p.ID, body+`,"enabled":false}`, nil); st != 204 {
+		t.Fatalf("disable proxy: %d", st)
+	}
+	hits := tp.Hits()
+	if _, _, st := h.signInOut(root, "code2"); st != 502 || tp.Hits() != hits {
+		t.Fatalf("disabled default must refuse, not go direct: %d, proxy hits %d→%d", st, hits, tp.Hits())
 	}
 }

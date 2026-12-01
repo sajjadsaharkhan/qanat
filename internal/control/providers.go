@@ -14,7 +14,6 @@ import (
 
 	"qanat/internal/core/oauth"
 	"qanat/internal/core/provider"
-	"qanat/internal/proxy"
 	"qanat/internal/store/db"
 )
 
@@ -119,9 +118,9 @@ func (s *Server) fetchProviderCatalog(r *http.Request, providerID string) (model
 	if err != nil {
 		return nil, "", http.StatusInternalServerError, err
 	}
-	client := &http.Client{}
-	if spec := s.accountProxySpec(r.Context(), admin); spec != nil {
-		client.Transport = proxy.NewTransport(spec)
+	client, err := s.upstreamClient(r.Context(), admin, 0)
+	if err != nil {
+		return nil, err.Error(), http.StatusBadGateway, nil
 	}
 	resp, err := client.Do(req)
 	if err != nil {
